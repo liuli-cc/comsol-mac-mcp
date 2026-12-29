@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import csv
 import json
+import logging
 import os
 import signal
 import time
@@ -24,6 +25,22 @@ from .protocol import (
     E_JOB_NOT_FOUND,
     resolve_safe_path,
 )
+
+logger = logging.getLogger("comsol_autonomous.batch")
+
+
+def _pid_alive(pid: int | None) -> bool:
+    if not pid or int(pid) <= 0:
+        return False
+    try:
+        os.kill(int(pid), 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    return True
 
 
 def _tail_text(path: Path, max_lines: int = 40) -> str:
@@ -64,6 +81,8 @@ class _TrackedJob:
             "pid": self.pid,
             "status": self.status,
             "returncode": self.returncode,
+            "started_at": self.start_time,
+            "ended_at": self.end_time,
             "wall_seconds": round(wall, 2),
             "command": self.command,
             "cwd": self.cwd,
@@ -82,6 +101,53 @@ class _TrackedJob:
             encoding="utf-8",
         )
 
+    @classmethod
+    def from_dict(cls, data: dict[str, Any], meta_path: Path) -> "_TrackedJob":
+        job_id = str(data["job_id"])
+        log_path = Path(str(data.get("log_path") or meta_path.parent / "batch.log"))
+        stdout_path = Path(str(data.get("stdout_path") or meta_path.parent / "stdout.log"))
+        stderr_path = Path(str(data.get("stderr_path") or meta_path.parent / "stderr.log"))
+        started_at = data.get("started_at")
+        ended_at = data.get("ended_at")
+        try:
+            start_val = float(started_at) if started_at is not None else None
+        except (TypeError, ValueError):
+            start_val = None
+        if start_val is None:
+            wall = data.get("wall_seconds")
+            try:
+                if ended_at is not None and wall is not None:
+                    start_val = float(ended_at) - float(wall)
+                else:
+                    raise ValueError("missing timestamps")
+            except (TypeError, ValueError):
+                start_val = meta_path.stat().st_mtime
+        try:
+            end_val = float(ended_at) if ended_at is not None else None
+        except (TypeError, ValueError):
+            end_val = None
+        status = str(data.get("status") or "unknown")
+        rc = data.get("returncode")
+        pid_val = data.get("pid")
+        pid = int(pid_val) if isinstance(pid_val, (int, float)) and not isinstance(pid_val, bool) else None
+        return cls(
+            job_id=job_id,
+            job_name=str(data.get("job_name") or job_id),
+            command=[str(x) for x in (data.get("command") or [])],
+            cwd=str(data.get("cwd") or ""),
+            input_file=str(data.get("input_file") or ""),
+            output_file=(str(data["output_file"]) if data.get("output_file") else None),
+            log_path=log_path,
+            stdout_path=stdout_path,
+            stderr_path=stderr_path,
+            meta_path=meta_path,
+            start_time=start_val,
+            pid=pid,
+            status=status,
+            returncode=int(rc) if isinstance(rc, (int, float)) and not isinstance(rc, bool) else None,
+            end_time=end_val,
+        )
+
 
 class BatchJobManager:
     """Manages non-blocking COMSOL Java compilation and headless batch solver jobs."""
@@ -94,6 +160,19 @@ class BatchJobManager:
         self._jobs: dict[str, _TrackedJob] = {}
         self._stdout_handles: dict[str, Any] = {}
         self._stderr_handles: dict[str, Any] = {}
+        self._load_existing_jobs()
+
+    def _load_existing_jobs(self) -> None:
+        for meta_path in sorted(self._jobs_dir.glob("*/job.json")):
+            try:
+                raw = json.loads(meta_path.read_text(encoding="utf-8"))
+                if not isinstance(raw, dict) or not raw.get("job_id"):
+                    raise ValueError("missing job_id")
+                job = _TrackedJob.from_dict(raw, meta_path)
+            except Exception as exc:
+                logger.warning("Skipping unreadable job metadata %s: %s", meta_path, exc)
+                continue
+            self._jobs[job.job_id] = job
 
     def _require_bin(self) -> Path:
         if not self._comsol_bin or not self._comsol_bin.exists():
@@ -105,7 +184,9 @@ class BatchJobManager:
         return self._comsol_bin
 
     def _refresh_job(self, job: _TrackedJob) -> None:
-        if job.process is not None and job.status == "running":
+        if job.status != "running":
+            return
+        if job.process is not None:
             rc = job.process.returncode
             if rc is not None:
                 job.returncode = int(rc)
@@ -113,6 +194,11 @@ class BatchJobManager:
                 job.status = "completed" if rc == 0 else "failed"
                 self._close_handles(job.job_id)
                 job.persist()
+            return
+        if not _pid_alive(job.pid):
+            job.end_time = job.end_time or time.time()
+            job.status = "unknown"
+            job.persist()
 
     def _close_handles(self, job_id: str) -> None:
         for store in (self._stdout_handles, self._stderr_handles):
@@ -291,8 +377,10 @@ class BatchJobManager:
 
     async def cancel_job(self, job_id: str) -> dict[str, Any]:
         job = self._get_job(job_id)
-        if job.process is None or job.status != "running":
+        if job.status != "running":
             return {"job_id": job.job_id, "cancelled": False, "status": job.status}
+        if job.process is None:
+            return await self._cancel_recovered_job(job)
         try:
             job.process.send_signal(signal.SIGTERM)
         except ProcessLookupError:
@@ -309,6 +397,39 @@ class BatchJobManager:
         job.end_time = time.time()
         job.status = "cancelled"
         self._close_handles(job.job_id)
+        job.persist()
+        return {"job_id": job.job_id, "cancelled": True, "status": job.status, "returncode": job.returncode}
+
+    async def _cancel_recovered_job(self, job: _TrackedJob) -> dict[str, Any]:
+        if not _pid_alive(job.pid):
+            job.end_time = job.end_time or time.time()
+            job.status = "unknown"
+            job.persist()
+            return {"job_id": job.job_id, "cancelled": False, "status": job.status}
+        try:
+            os.kill(int(job.pid), signal.SIGTERM)
+        except ProcessLookupError:
+            job.end_time = time.time()
+            job.status = "unknown"
+            job.persist()
+            return {"job_id": job.job_id, "cancelled": False, "status": job.status}
+        except PermissionError as exc:
+            raise ComsolMCPError(
+                E_INVALID_ARGUMENT,
+                f"Permission denied terminating recovered job '{job.job_id}' (pid {job.pid}).",
+            ) from exc
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            if not _pid_alive(job.pid):
+                break
+            await asyncio.sleep(0.1)
+        if _pid_alive(job.pid):
+            try:
+                os.kill(int(job.pid), signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        job.end_time = time.time()
+        job.status = "cancelled"
         job.persist()
         return {"job_id": job.job_id, "cancelled": True, "status": job.status, "returncode": job.returncode}
 

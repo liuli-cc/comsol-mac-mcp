@@ -41,7 +41,7 @@ flowchart LR
 | **9. 自动化科研验证** | 3 | `comsol_mesh_convergence_study`, `comsol_parametric_sweep_batch`, `comsol_model_diff` | 粗/中/细网格自动求解 + **Richardson 外推 & Roache GCI ($F_s=1.25$)**；笛卡尔参数网格有界并发批处理 + CSV 门槛；Model-as-Code `.java` 统一 Diff |
 | **10. 多物理场蓝图** | 2 | `comsol_blueprint_list`, `comsol_blueprint_build` | 6 套带解析解参考公式的参数化科研骨架（传热/悬臂梁/层流通道/热固耦合/电容/声腔特征频率） |
 | **11. 通用安全 Java API 桥** | 1 | `comsol_api_invoke` | 起点锁定 `model.java`、中间对象限定 `com.comsol.*`、黑名单拦截反射/OS 命令，支持 1D/2D `JArray` 自动装箱 |
-| **12. 异步批处理与门槛** | 7 | `comsol_batch_compile`, `comsol_batch_start`, `comsol_batch_status`, `comsol_batch_log`, `comsol_batch_cancel`, `comsol_batch_list`, `comsol_check_csv_gate` | 异步 `comsol compile/batch` 子进程管理与持久化 `job.json`、纯 Python CSV 硬门槛（`min_rows`, `no_nan`, `min_ge`, `max_le`, `abs_max_le`） |
+| **12. 异步批处理与门槛** | 7 | `comsol_batch_compile`, `comsol_batch_start`, `comsol_batch_status`, `comsol_batch_log`, `comsol_batch_cancel`, `comsol_batch_list`, `comsol_check_csv_gate` | 异步 `comsol compile/batch` 子进程管理与持久化 `job.json`（服务重启后按 `jobs_dir/*/job.json` 恢复跟踪，`running` 且进程已不在的作业标为 `unknown`）、纯 Python CSV 硬门槛（`min_rows`, `no_nan`, `min_ge`, `max_le`, `abs_max_le`） |
 
 ---
 

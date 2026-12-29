@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import csv
 import json
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -15,6 +16,7 @@ from mcp.client.session import ClientSession
 from mcp.client.stdio import StdioServerParameters, stdio_client
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+from comsol_autonomous.batch_runner import BatchJobManager
 from comsol_autonomous.manuals import ManualSearchEngine
 
 SERVER_BIN = str(Path(__file__).resolve().parents[1] / "bin" / "comsol-mcp")
@@ -330,6 +332,119 @@ class TestProtocolMockStdio(unittest.TestCase):
 
                     stop = _parse_tool_json(await session.call_tool("comsol_session_stop", {}))
                     self.assertTrue(stop["ok"])
+
+
+def _write_job_json(jobs_dir: Path, job_id: str, **overrides: Any) -> Path:
+    jdir = jobs_dir / job_id
+    jdir.mkdir(parents=True, exist_ok=True)
+    meta_path = jdir / "job.json"
+    data: dict[str, Any] = {
+        "job_id": job_id,
+        "job_name": "demo_job",
+        "pid": None,
+        "status": "completed",
+        "returncode": 0,
+        "started_at": 1700000000.0,
+        "ended_at": 1700000005.0,
+        "wall_seconds": 5.0,
+        "command": ["comsol", "batch"],
+        "cwd": str(jdir),
+        "input_file": str(jdir / "in.mph"),
+        "output_file": str(jdir / "out.mph"),
+        "log_path": str(jdir / "batch.log"),
+        "stdout_path": str(jdir / "stdout.log"),
+        "stderr_path": str(jdir / "stderr.log"),
+        "meta_path": str(meta_path),
+    }
+    data.update(overrides)
+    meta_path.write_text(json.dumps(data), encoding="utf-8")
+    return meta_path
+
+
+class TestBatchJobRecovery(unittest.TestCase):
+    def test_recovered_jobs_survive_manager_restart(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            jobs_dir = Path(tmp) / "jobs"
+            _write_job_json(jobs_dir, "done000001", job_name="finished_case")
+            _write_job_json(jobs_dir, "dead000002", job_name="killed_case", status="running", pid=999999, returncode=None, ended_at=None)
+            (jobs_dir / "broken0003").mkdir()
+            (jobs_dir / "broken0003" / "job.json").write_text("{not valid json", encoding="utf-8")
+            (jobs_dir / "noid000004").mkdir()
+            (jobs_dir / "noid000004" / "job.json").write_text("{}", encoding="utf-8")
+            (jobs_dir / "zzz0000005").mkdir()
+            (jobs_dir / "zzz0000005" / "job.json").write_text(json.dumps({"job_id": "bad_fields", "pid": "xyz"}), encoding="utf-8")
+
+            mgr = BatchJobManager(comsol_bin=Path(tmp) / "no_comsol", jobs_dir=jobs_dir)
+            listed = asyncio.run(mgr.list_jobs())
+            self.assertEqual(listed["count"], 3)
+            by_id = {j["job_id"]: j for j in listed["jobs"]}
+            self.assertEqual(by_id["done000001"]["status"], "completed")
+            self.assertEqual(by_id["done000001"]["job_name"], "finished_case")
+            self.assertEqual(by_id["done000001"]["started_at"], 1700000000.0)
+            self.assertEqual(by_id["dead000002"]["status"], "unknown")
+            self.assertIsNotNone(by_id["dead000002"]["ended_at"])
+            self.assertEqual(by_id["bad_fields"]["status"], "unknown")
+
+            status = asyncio.run(mgr.get_status("done000001"))
+            self.assertEqual(status["status"], "completed")
+            log = asyncio.run(mgr.read_log("done000001", tail_lines=5))
+            self.assertEqual(log["status"], "completed")
+            cancel_done = asyncio.run(mgr.cancel_job("done000001"))
+            self.assertFalse(cancel_done["cancelled"])
+
+    def test_recovered_running_job_is_cancelled_via_pid(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            jobs_dir = Path(tmp) / "jobs"
+            proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+            try:
+                _write_job_json(jobs_dir, "live000001", status="running", pid=proc.pid, returncode=None, ended_at=None)
+                _write_job_json(jobs_dir, "gone000002", status="running", pid=999999, returncode=None, ended_at=None)
+
+                mgr = BatchJobManager(comsol_bin=Path(tmp) / "no_comsol", jobs_dir=jobs_dir)
+                listed = {j["job_id"]: j for j in asyncio.run(mgr.list_jobs())["jobs"]}
+                self.assertEqual(listed["live000001"]["status"], "running")
+                self.assertEqual(listed["gone000002"]["status"], "unknown")
+
+                res = asyncio.run(mgr.cancel_job("live000001"))
+                self.assertTrue(res["cancelled"])
+                self.assertEqual(res["status"], "cancelled")
+                self.assertIsNotNone(proc.wait(timeout=10))
+                persisted = json.loads((jobs_dir / "live000001" / "job.json").read_text(encoding="utf-8"))
+                self.assertEqual(persisted["status"], "cancelled")
+                self.assertIsNotNone(persisted["ended_at"])
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait(timeout=10)
+
+    def test_started_batch_job_persists_timestamps(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            jobs_dir = Path(tmp) / "jobs"
+            fake = Path(tmp) / "fake_comsol"
+            fake.write_text("#!/bin/sh\nsleep 30\n", encoding="utf-8")
+            fake.chmod(0o755)
+
+            async def _run() -> None:
+                mgr = BatchJobManager(comsol_bin=fake, jobs_dir=jobs_dir)
+                job = await mgr.start_batch(input_file=str(_write_dummy(tmp)), cores=1)
+                try:
+                    persisted = json.loads((jobs_dir / job["job_id"] / "job.json").read_text(encoding="utf-8"))
+                    self.assertIsInstance(persisted["started_at"], float)
+                    self.assertIsNone(persisted["ended_at"])
+                    self.assertEqual(persisted["status"], "running")
+                finally:
+                    await mgr.cancel_job(job["job_id"])
+                final = json.loads((jobs_dir / job["job_id"] / "job.json").read_text(encoding="utf-8"))
+                self.assertEqual(final["status"], "cancelled")
+                self.assertIsInstance(final["ended_at"], float)
+
+            asyncio.run(_run())
+
+
+def _write_dummy(tmp: str) -> Path:
+    p = Path(tmp) / "dummy.mph"
+    p.write_text("dummy", encoding="utf-8")
+    return p
 
 
 if __name__ == "__main__":

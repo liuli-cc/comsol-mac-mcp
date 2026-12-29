@@ -1108,7 +1108,7 @@ async def comsol_batch_cancel(ctx: Context, job_id: str) -> dict[str, Any]:
 
 @mcp.tool(annotations=_READ_ONLY)
 async def comsol_batch_list(ctx: Context) -> dict[str, Any]:
-    """List all batch jobs tracked during this MCP server lifetime."""
+    """List all batch jobs tracked in the jobs directory, including jobs recovered from earlier server runs."""
     return await _run_tool(_ctx(ctx).jobs.list_jobs())
 
 
